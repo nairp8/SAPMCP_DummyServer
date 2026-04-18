@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "sap-odata": {
+      "command": "python",
+      "args": ["mcp_server.py"],
+      "cwd": "C:/Users/nairp/OneDrive/Documents/KiroProjects/SAPMCP/odata-server",
+      "env": {}
+    }
+  }
+}
