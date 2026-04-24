@@ -27,6 +27,13 @@ WHY SAP_MOCK mode:
     from_env() points base_url at http://localhost:8001 (mock_server.py)
     instead of SAP_HOST. The same client code works against both targets —
     only the base URL changes.
+
+WHY cookie mode:
+    Some enterprise SAP systems use Okta SSO and do not expose Basic Auth
+    for named users. In this case, session cookies extracted from a browser
+    session can be injected via SAP_USE_COOKIES=true and SAP_COOKIES=<value>.
+    This is a development/testing workaround only — cookies expire with the
+    Okta session (typically 8-12 hours) and must be refreshed manually.
 """
 
 import os
@@ -60,6 +67,8 @@ class SapAuthError(SapODataError):
 
     Raised when SAP returns 401 Unauthorized. This means SAP_USER or
     SAP_PASSWORD in .env is wrong, or the user account is locked.
+    In cookie mode this means the browser session has expired and
+    SAP_COOKIES needs to be refreshed from DevTools.
     """
 
 
@@ -105,15 +114,23 @@ class SapODataClient:
     The underlying httpx.AsyncClient is created lazily on the first request
     so that importing this module never triggers a network connection.
 
+    Three modes of operation:
+      1. Mock mode (SAP_MOCK=true): points at localhost:8001, no auth required
+      2. Cookie mode (SAP_USE_COOKIES=true): uses browser session cookies for
+         enterprise systems with Okta SSO — cookies must be refreshed manually
+      3. Basic Auth mode (default): uses SAP_USER + SAP_PASSWORD for direct auth
+
     In mock mode (SAP_MOCK=true in .env), base_url is overridden to point
     at the local mock server. All other behaviour is identical.
     """
 
     base_url: str       # e.g. "https://my-trial.s4hana.cloud.sap:44300"
-    username: str       # SAP_USER
-    password: str       # SAP_PASSWORD
+    username: str       # SAP_USER (empty string in cookie mode)
+    password: str       # SAP_PASSWORD (empty string in cookie mode)
     sap_client: str     # SAP_CLIENT — sent as sap-client header on every request
-    mock_mode: bool = False  # True when SAP_MOCK=true; skips TLS and auth setup
+    mock_mode: bool = False    # True when SAP_MOCK=true; skips TLS and auth setup
+    cookie_mode: bool = False  # True when SAP_USE_COOKIES=true; uses browser cookies
+    cookies: str = ""          # Raw Cookie header value from browser DevTools
 
     # WHY field(default=None, init=False): the httpx client is created lazily
     # on the first HTTP call. Creating it at __init__ time would open a
@@ -125,15 +142,14 @@ class SapODataClient:
         """
         Construct a SapODataClient from environment variables.
 
-        Reads SAP_HOST, SAP_USER, SAP_PASSWORD, SAP_CLIENT from os.environ
-        (populated by load_dotenv() in mcp_server.py before this is called).
-
-        When SAP_MOCK=true is set, base_url is overridden to the local mock
-        server and credential validation is skipped — the mock requires no auth.
+        Three modes checked in this order:
+          1. SAP_MOCK=true        → mock mode, points at localhost:8001
+          2. SAP_USE_COOKIES=true → cookie mode, uses browser session cookies
+          3. default              → Basic Auth with SAP_USER + SAP_PASSWORD
 
         Raises:
-            EnvironmentError: if any required variable is missing or empty
-                              (only checked when SAP_MOCK is not true).
+            EnvironmentError: if required variables are missing for the
+                              selected mode.
         """
         mock_mode = os.environ.get("SAP_MOCK", "false").strip().lower() == "true"
 
@@ -146,6 +162,36 @@ class SapODataClient:
                 password="mock_password",  # noqa: S106 — not a real credential
                 sap_client="100",
                 mock_mode=True,
+            )
+
+        # Cookie mode — for Okta SSO enterprise systems that do not expose
+        # Basic Auth for named users. Cookies are extracted from a browser
+        # DevTools session and injected as a raw Cookie header.
+        cookie_mode = os.environ.get("SAP_USE_COOKIES", "false").strip().lower() == "true"
+
+        if cookie_mode:
+            host = os.environ.get("SAP_HOST", "").strip()
+            cookies = os.environ.get("SAP_COOKIES", "").strip()
+            sap_client = os.environ.get("SAP_CLIENT", "030").strip()
+
+            if not host:
+                raise EnvironmentError(
+                    "SAP_HOST is required when SAP_USE_COOKIES=true"
+                )
+            if not cookies:
+                raise EnvironmentError(
+                    "SAP_COOKIES is required when SAP_USE_COOKIES=true. "
+                    "Extract from browser DevTools → Network → any OData "
+                    "request → Request Headers → Cookie."
+                )
+
+            return cls(
+                base_url=host.rstrip("/"),
+                username="",           # not used in cookie mode
+                password="",           # not used in cookie mode
+                sap_client=sap_client,
+                cookie_mode=True,
+                cookies=cookies,
             )
 
         # Real SAP mode — all four variables are required
@@ -179,6 +225,11 @@ class SapODataClient:
         time (module level). If the client were created in __init__, every
         import would open a connection pool — even before any tool is called.
         Lazy init defers the cost to the first actual tool invocation.
+
+        Three client configurations:
+          - Mock mode: no auth, no TLS config, points at localhost
+          - Cookie mode: Cookie header injected, verify=False for internal certs
+          - Basic Auth mode: httpx auth tuple, sap-client header, verify=False
         """
         if self._client is None:
             if self.mock_mode:
@@ -187,6 +238,22 @@ class SapODataClient:
                 self._client = httpx.AsyncClient(
                     timeout=30.0,
                 )
+
+            elif self.cookie_mode:
+                # WHY Cookie header not httpx cookies param:
+                # Browser cookies are a raw string from DevTools. Passing them
+                # as a header is simpler than parsing them into a cookie jar.
+                # WHY verify=False: enterprise SAP systems often use internal
+                # certificates not trusted by the default CA bundle.
+                self._client = httpx.AsyncClient(
+                    headers={
+                        "Cookie": self.cookies,
+                        "sap-client": self.sap_client,
+                    },
+                    verify=False,
+                    timeout=30.0,
+                )
+
             else:
                 # WHY verify=False: SAP trial uses a self-signed certificate.
                 # WHY sap-client header: routes the request to the correct SAP client.
@@ -223,7 +290,7 @@ class SapODataClient:
             dict        when key is given — the d object for the single entity
 
         Raises:
-            SapAuthError:      HTTP 401 — wrong credentials
+            SapAuthError:      HTTP 401 — wrong credentials or expired cookies
             SapNotFoundError:  HTTP 404 — entity key not found
             SapODataError:     any other non-2xx response
         """
@@ -243,10 +310,11 @@ class SapODataClient:
         client = self._get_client()
         response = await client.get(url, params=query)
 
-        # Map HTTP status codes to domain exceptions with actionable messages.
         if response.status_code == 401:
             raise SapAuthError(
-                "SAP authentication failed — check SAP_USER and SAP_PASSWORD in .env"
+                "SAP authentication failed — check SAP_USER and SAP_PASSWORD in .env, "
+                "or refresh SAP_COOKIES in .env if using cookie mode "
+                "(F12 → Network → any OData request → Request Headers → Cookie)"
             )
         if response.status_code == 404:
             label = f"{entity_set}('{key}')" if key else entity_set
@@ -294,7 +362,8 @@ class SapODataClient:
 
         if response.status_code == 401:
             raise SapAuthError(
-                "SAP authentication failed — check SAP_USER and SAP_PASSWORD in .env"
+                "SAP authentication failed — check SAP_USER and SAP_PASSWORD in .env, "
+                "or refresh SAP_COOKIES in .env if using cookie mode"
             )
         if response.status_code == 404:
             raise SapNotFoundError(f"Metadata not found for service: {service}")
